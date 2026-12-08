@@ -124,6 +124,10 @@ class Chain:
                         extensions = m.group(7)
                         if action and action not in ["DROP", "REJECT"]:   # We only want drops and rejects
                             continue
+                        # Any-source rules are host firewall policy, never a Blocky ban. Matching them
+                        # would make every allow delete the host's default drop/reject rules.
+                        if source in ("0.0.0.0/0", "::/0"):
+                            continue
                         entry = Entry(
                             self.chain, line_number, action, protocol, option, source, destination, extensions
                         )
@@ -169,6 +173,10 @@ class Chain:
                             destination = m.group(5)
                             extensions = m.group(6)
                             if action and action not in ["DROP", "REJECT"]:   # We only want drops and rejects
+                                continue
+                            # Any-source rules are host firewall policy, never a Blocky ban. Matching them
+                            # would make every allow delete the host's default drop/reject rules.
+                            if source in ("0.0.0.0/0", "::/0"):
                                 continue
                             entry = Entry(
                                 self.chain, line_number, action, protocol, None, source, destination, extensions
