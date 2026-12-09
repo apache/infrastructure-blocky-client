@@ -1,0 +1,18 @@
+[project]
+name = "blocky-client"
+version = "0.1.0"
+description = "Blocky4 client app for ASF Infra"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.23.0",
+    "netaddr>=0.7.19",
+    "websockets>=8.1",
+    "PyYAML>=5.3.1",
+    "asfpy>=0.46",
+    "aiohttp",
+]
+
+[tool.uv]
+package = false
