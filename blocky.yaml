@@ -3,7 +3,6 @@ api_host:         https://blocky.apache.org/
 pubsub_host:      https://pubsub.apache.org:2070/blocky
 update_interval:  300
 chains: 
-  - INPUT
   - fail2ban-default
   - fail2ban-aardvark
   - fail2ban-ssh

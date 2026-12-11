@@ -27,6 +27,20 @@ MAX_IPTABLES_TRIES = 10  # If we can't get iptables to unlock after 10 retries, 
 ENV_EXEC = "/usr/bin/env"
 IPTABLES_EXEC = shutil.which("iptables")
 IP6TABLES_EXEC = shutil.which("ip6tables")
+IPSET_EXEC = shutil.which("ipset")
+
+# Bans live in one ipset per IP version, matched by a single DROP rule per version at the top of INPUT.
+# Keeping thousands of bans out of iptables keeps them out of Puppet's way: the puppetlabs-firewall module
+# misnames unmanaged rules once a host has ~1000 of them and then rewrites the wrong line.
+SETS = {4: "blocky4", 6: "blocky6"}
+# The comment must be unique across IPv4 and IPv6 (Puppet checks names across both), and must sort before
+# every Puppet rule name ("000 ...") so Puppet's idea of rule order matches the rule really being first.
+RULE_COMMENTS = {4: "0 blocky ipv4", 6: "0 blocky ipv6"}
+MAX_SET_SIZE = 1048576
+# A ban left in INPUT by Blocky/3 or earlier Blocky/4, as printed by iptables -S
+LEGACY_BAN = re.compile(r'^-A INPUT -s (\S+) -m comment --comment (?:"(.*)"|(\S+)) -j DROP$')
+# Puppet names rules "<number> <text>"; never touch those
+PUPPET_NAME = re.compile(r"^\d+[ \t-]")
 
 
 class Entry:
@@ -270,6 +284,133 @@ async def iptables(chain, ip, action, message="Blocked by Blocky/4"):
         print(err)
         return False
     return True
+
+async def run(*args):
+    """Runs a command, returns (returncode, stdout, stderr)"""
+    proc = await asyncio.subprocess.create_subprocess_exec(
+        ENV_EXEC, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await proc.communicate()
+    return proc.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
+
+
+class IPSet(Chain):
+    """Blocky's own bans, kept in the blocky4/blocky6 ipsets"""
+
+    def __init__(self):
+        super().__init__("blocky")
+        self.execs = {4: IPTABLES_EXEC, 6: IP6TABLES_EXEC}
+
+    async def setup(self):
+        """Creates the sets and their INPUT rules, then moves any old per-rule bans out of INPUT"""
+        if not IPSET_EXEC:
+            print("ipset not found, Blocky cannot ban anything! (is the ipset package installed?)")
+            sys.exit(-1)
+        for version, name in SETS.items():
+            family = "inet" if version == 4 else "inet6"
+            rc, _, err = await run(
+                IPSET_EXEC, "create", name, "hash:net", "family", family, "comment", "maxelem", str(MAX_SET_SIZE), "-exist"
+            )
+            if rc != 0:
+                print(f"Could not create ipset {name}: {err.strip()}")
+                sys.exit(-1)
+        await self.ensure_rules()
+        await self.migrate()
+        await self.refresh()
+
+    async def ensure_rules(self):
+        """Makes sure INPUT drops traffic from the sets. Inserted at the top, so a ban beats every accept rule"""
+        for version, exe in self.execs.items():
+            if not exe:
+                continue
+            spec = ["-m", "set", "--match-set", SETS[version], "src", "-m", "comment", "--comment", RULE_COMMENTS[version], "-j", "DROP"]
+            rc, _, _ = await run(exe, "-w", "-C", "INPUT", *spec)
+            if rc != 0:
+                rc, _, err = await run(exe, "-w", "-I", "INPUT", "1", *spec)
+                if rc == 0:
+                    print(f"Added '{RULE_COMMENTS[version]}' rule to the top of INPUT")
+                else:
+                    print(f"Could not add '{RULE_COMMENTS[version]}' rule to INPUT: {err.strip()}")
+
+    async def migrate(self):
+        """Moves bans that older Blocky versions added as INPUT rules into the sets.
+        The new entry goes in before the old rule is deleted, so the ban never lapses."""
+        for version, exe in self.execs.items():
+            if not exe:
+                continue
+            rc, out, err = await run(exe, "-w", "-S", "INPUT")
+            if rc != 0:
+                print(f"Could not list INPUT: {err.strip()}")
+                continue
+            moved = 0
+            for line in out.splitlines():
+                m = LEGACY_BAN.match(line)
+                if not m:
+                    continue
+                source = m.group(1)
+                comment = m.group(2).replace('\\"', '"') if m.group(2) is not None else m.group(3)
+                if PUPPET_NAME.match(comment) or netaddr.IPNetwork(source).prefixlen == 0:
+                    continue
+                if not await self._ipset("add", source, comment):
+                    continue
+                rc, _, err = await run(exe, "-w", "-D", "INPUT", "-s", source, "-m", "comment", "--comment", comment, "-j", "DROP")
+                if rc == 0:
+                    moved += 1
+                else:
+                    print(f"Could not remove old INPUT ban for {source}: {err.strip()}")
+            if moved:
+                print(f"Moved {moved} IPv{version} bans from INPUT rules to ipset {SETS[version]}")
+
+    async def refresh(self):
+        """Gets the list of bans in both sets"""
+        items = []
+        for version, name in SETS.items():
+            rc, out, err = await run(IPSET_EXEC, "save", name)
+            if rc != 0:
+                print(f"Could not list ipset {name}: {err.strip()}")
+                continue
+            items += parse_ipset_save(out, name, version, len(items))
+        self.items = items
+
+    async def add(self, ip, reason="No reason given"):
+        """Bans an IP or CIDR block"""
+        return await self._ipset("add", ip, reason)
+
+    async def remove(self, ip):
+        """Unbans an IP or net block"""
+        entry = self.is_blocked(ip)
+        if not entry:
+            return False
+        print(f"Removing entry {entry.source} from ipset {entry.chain}")
+        rv = await self._ipset("del", entry.source)
+        await self.refresh()
+        return rv
+
+    async def _ipset(self, action, ip, comment=None):
+        net = netaddr.IPNetwork(ip)
+        args = [IPSET_EXEC, action, SETS[net.version], str(net.cidr), "-exist"]
+        if comment is not None:
+            # ipset refuses '"' in comments and caps them at 255 bytes
+            comment = comment.replace('"', "'")
+            args += ["comment", comment.encode("utf-8")[:255].decode("utf-8", "ignore")]
+        rc, _, err = await run(*args)
+        if rc != 0:
+            print(f"ipset {action} {net.cidr} failed: {err.strip()}")
+        return rc == 0
+
+
+def parse_ipset_save(out, name, version, offset=0):
+    """Turns 'ipset save' output into Entry objects, so uploads keep the same shape as iptables rules"""
+    entries = []
+    anywhere = "0.0.0.0/0" if version == 4 else "::/0"
+    for line in out.splitlines():
+        m = re.match(r'^add \S+ (\S+)(?: comment "(.*)")?$', line)
+        if m:
+            entries.append(
+                Entry(name, str(offset + len(entries) + 1), "DROP", "all", "--", m.group(1), anywhere, f"/* {m.group(2) or ''} */")
+            )
+    return entries
+
 
 # Tests go below:
 

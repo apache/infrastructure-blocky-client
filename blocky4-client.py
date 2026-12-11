@@ -94,6 +94,7 @@ async def process_changes(config, chains, allow=[], block=[]):
                 rv = await chain.remove(rule)
                 if not rv:
                     print("Could not remove ban for %s from iptables!" % ip)
+                    break
                 else:
                     rule, chain = find_block(chains, as_block)
 
@@ -137,10 +138,13 @@ async def process_changes(config, chains, allow=[], block=[]):
 async def loop(config):
     uri = config["api_host"]
 
-    # Get current list of bans in iptables, upload it to blocky server
-    chains_to_check = config.get("chains") or ["INPUT"]
-    chains = []
-    for chain_name in chains_to_check:
+    # Our own bans live in ipsets. Other chains (fail2ban) are only read, so allows can lift their bans too.
+    ban_set = iptables.IPSet()
+    await ban_set.setup()
+    chains = [ban_set]
+    for chain_name in config.get("chains") or []:
+        if chain_name == "INPUT":  # Puppet's rules live here; never treat them as bans
+            continue
         chain = iptables.Chain(chain_name)
         await chain.refresh()
         chains.append(chain)
@@ -169,6 +173,7 @@ async def loop(config):
                 await process_changes(config, chains, allow=[payload["allow"]])
         # Time to re-upload our own current list of bans?
         if last_upload + config.get("upload_interval", 300) < time.time():
+            await ban_set.ensure_rules()  # Put the INPUT rules back if anything flushed them
             await upload_iptables(config, chains)
             last_upload = time.time()
 
