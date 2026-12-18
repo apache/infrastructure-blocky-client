@@ -136,6 +136,7 @@ class Chain:
                 break
         # Get IPv6 list
         if IP6TABLES_EXEC:
+            out = None
             for i in range(0, MAX_IPTABLES_TRIES):
                 try:
                     proc = await asyncio.subprocess.create_subprocess_exec(
@@ -162,7 +163,7 @@ class Chain:
                         continue
                     await asyncio.sleep(1)  # write lock, probably
                 if out:
-                    for line in out.decode("ascii").split("\n"):
+                    for line in out.decode("utf-8", errors="replace").split("\n"):
                         # Unlike ipv4 iptables, the 'option' thing is blank here, so omit it
                         m = re.match(r"^(\d+)\s+([-0-9a-zA-Z]+)\s+(all|tcp|udp)\s+([0-9a-f.:/]+)\s+([0-9a-f.:/]+)\s*(.*?)$", line)
                         if m:
